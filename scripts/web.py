@@ -626,7 +626,7 @@ class LLMClient:
             "model": self.model,
             "messages": [{"role": "user", "content": "请简短回复：OK"}],
             "temperature": 0.0,
-            "max_tokens": 32,
+            "max_tokens": 512,
         }
         data_bytes = json.dumps(payload).encode("utf-8")
         req = urllib.request.Request(
