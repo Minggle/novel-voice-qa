@@ -626,7 +626,7 @@ class LLMClient:
             "model": self.model,
             "messages": [{"role": "user", "content": "请简短回复：OK"}],
             "temperature": 0.0,
-            "max_tokens": 32,
+            "max_tokens": 512,
         }
         data_bytes = json.dumps(payload).encode("utf-8")
         req = urllib.request.Request(
@@ -3658,15 +3658,34 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     }
 
     function playAudio(url, btn) {
+      // 同一按钮已有音频：在播放/暂停之间切换，不重新开始
+      if (btn._audio && btn._audioUrl === url) {
+        const a = btn._audio;
+        if (!a.paused) {
+          a.pause();
+          btn.textContent = '▶';
+        } else {
+          if (currentAudio && currentAudio !== a) currentAudio.pause();
+          document.querySelectorAll('.play-btn').forEach(b => { if (b !== btn) b.textContent = '▶'; });
+          currentAudio = a;
+          btn.textContent = '❚❚';
+          a.play().catch(e => { console.warn('Play failed:', e); btn.textContent = '▶'; });
+        }
+        return;
+      }
       if (currentAudio) {
         currentAudio.pause();
         document.querySelectorAll('.play-btn').forEach(b => b.textContent = '▶');
       }
       const audio = new Audio(url);
+      btn._audio = audio;
+      btn._audioUrl = url;
       currentAudio = audio;
       btn.textContent = '❚❚';
       audio.onended = () => { btn.textContent = '▶'; };
-      audio.onerror = () => { btn.textContent = '▶'; alert('语音加载失败'); };
+      audio.onpause = () => { btn.textContent = '▶'; };
+      audio.onplay = () => { btn.textContent = '❚❚'; };
+      audio.onerror = () => { btn._audio = null; btn._audioUrl = null; btn.textContent = '▶'; alert('语音加载失败'); };
       audio.play().catch(e => { console.warn('Autoplay prevented:', e); btn.textContent = '▶'; });
     }
 
@@ -3710,10 +3729,9 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         appendMessage('bot', data.answer, data, histItem);
 
         if (autoPlayToggle.checked && data.audio_url) {
-          const audio = new Audio(data.audio_url);
-          if (currentAudio) currentAudio.pause();
-          currentAudio = audio;
-          audio.play().catch(e => console.log('Autoplay policy caught:', e));
+          const btns = chatArea.querySelectorAll('.play-btn');
+          const lastBtn = btns[btns.length - 1];
+          if (lastBtn) playAudio(data.audio_url, lastBtn);
         }
       } catch (err) {
         chatArea.removeChild(loadingBody.parentElement);
