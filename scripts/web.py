@@ -3870,7 +3870,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         const res = await fetch('/api/ask', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ question: q, voice: voice })
+          body: JSON.stringify({ question: q, voice: voice, auto_play: autoPlayToggle.checked })
         });
         const data = await res.json();
 
@@ -4792,10 +4792,13 @@ class NovelQAHandler(http.server.BaseHTTPRequestHandler):
                     return
 
             # 2. 若在磁盘缓存未直接命中，但属于已注册待合成的任务，优先流式边合成边输出（首包直达），失败再回退同步合成
+            # 注意：Chrome <audio> 首次播放默认携带 Range: bytes=0-，对从 0 开始的请求应直接走流式 200 OK
             pending_item = self.tts.get_pending(hash_part)
             if pending_item:
                 pending_text, pending_voice, pending_rate = pending_item
-                if self.tts.resolve_edge_voice(pending_voice) and not self.headers.get("Range"):
+                range_hdr = (self.headers.get("Range") or "").strip()
+                is_start_req = (not range_hdr) or bool(re.match(r"^bytes=0-(?:\d+)?$", range_hdr))
+                if self.tts.resolve_edge_voice(pending_voice) and is_start_req:
                     headers_sent = False
 
                     def _write_chunk(data: bytes):
@@ -4803,6 +4806,7 @@ class NovelQAHandler(http.server.BaseHTTPRequestHandler):
                         if not headers_sent:
                             self.send_response(200)
                             self.send_header("Content-Type", "audio/mpeg")
+                            self.send_header("Accept-Ranges", "none")
                             self.send_header("Cache-Control", "public, max-age=86400")
                             self.send_header("Access-Control-Allow-Origin", "*")
                             self.end_headers()
@@ -5147,9 +5151,9 @@ class NovelQAHandler(http.server.BaseHTTPRequestHandler):
             else:
                 ans["sig"] = ""
 
-            # 注册挂起任务，已缓存直接复用，未缓存则在后台线程预热合成，杜绝阻塞主问答请求
+            # 注册挂起任务：若前端开启自动朗读，浏览器会立即拉流并顺带落盘，跳过后台重复预热避免双连接争抢
             self.tts.register_pending(ck, answer_text, voice, rate)
-            if not self.tts.is_cached(ck):
+            if not self.tts.is_cached(ck) and not bool(data.get("auto_play", False)):
                 self.tts.submit_background_synthesize(answer_text, voice, rate)
 
             self._send_json(ans)
