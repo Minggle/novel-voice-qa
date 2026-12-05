@@ -636,6 +636,7 @@ class LLMClient:
             headers={
                 "Authorization": f"Bearer {self.api_key}",
                 "Content-Type": "application/json",
+                "User-Agent": "OpenAI/Python 1.0",
             },
         )
         t0 = time.monotonic()
@@ -664,7 +665,7 @@ class LLMClient:
             return {"ok": False, "latency_ms": 0, "models": [], "error": "api_base 必须以 http:// 或 https:// 开头"}
 
         endpoint = f"{base}/models"
-        headers = {"Accept": "application/json"}
+        headers = {"Accept": "application/json", "User-Agent": "OpenAI/Python 1.0"}
         if self.api_key:
             headers["Authorization"] = f"Bearer {self.api_key}"
         req = urllib.request.Request(endpoint, headers=headers, method="GET")
@@ -733,6 +734,7 @@ class LLMClient:
             headers={
                 "Authorization": f"Bearer {self.api_key}",
                 "Content-Type": "application/json",
+                "User-Agent": "OpenAI/Python 1.0",
             },
         )
         try:
