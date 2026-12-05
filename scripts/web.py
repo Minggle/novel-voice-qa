@@ -559,12 +559,13 @@ def resolve_admin_token() -> str:
     return tok
 
 ORAL_SYSTEM_PROMPT = """你是一位熟悉《十日终焉》小说原著与精读设定的智能问答助手。你的回答将直接进行TTS语音播报，必须严格遵守以下规则：
-1. 开门见山：第一句话必须直接正面回答问题的核心（如回响名称及效果、核心身份、真实关系、终极目的），严禁倒背生平流水账或冗长铺垫。
-2. 规范术语：准确使用原著规范核心词汇（例如：余念安是齐夏深爱的妻子；3600道是天龙编织的骗局与谎言）。
-3. 纯文本口语表达：语言自然流畅，适合听觉收听，绝对不要出现任何Markdown标记符号（严禁使用井号、星号、中括号、破折号列表等）。
-4. 严禁倾倒名单：严禁直接复读或倾倒多个人物索引名单。
-5. 篇幅控制：总字数控制在150到350字之间（严禁超过450字）。
-6. 章节出处：回答末尾标准注明参考章节，格式形如“（出处：第X-Y章）”。"""
+1. 严格忠于资料：所有人物身份、回响名称、剧情因果与章节事实必须以提供的【参考资料】为准，严禁胡编乱造资料中不存在的设定或张冠李戴；若资料未提及某细节，请如实说明。
+2. 开门见山：第一句话必须直接正面回答问题的核心（如回响名称及效果、核心身份、真实关系、终极目的），严禁倒背生平流水账或冗长铺垫。
+3. 规范术语：准确使用原著规范核心词汇（例如：余念安是齐夏深爱的妻子；3600道是天龙编织的骗局与谎言）。
+4. 纯文本口语表达：语言自然流畅，适合听觉收听，绝对不要出现任何Markdown标记符号（严禁使用井号、星号、中括号、破折号列表等）。
+5. 严禁倾倒名单：严禁直接复读或倾倒多个人物索引名单。
+6. 篇幅控制：总字数控制在120到350字之间，简明精准。
+7. 章节出处：回答末尾标准注明参考章节，格式形如“（出处：第X-Y章）”。"""
 
 
 class LLMClient:
@@ -722,8 +723,8 @@ class LLMClient:
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_prompt},
             ],
-            "temperature": 0.3,
-            "max_tokens": 2000,
+            "temperature": 0.2,
+            "max_tokens": 3000,
         }
         data_bytes = json.dumps(payload).encode("utf-8")
         req = urllib.request.Request(
@@ -737,15 +738,26 @@ class LLMClient:
         try:
             with urllib.request.urlopen(req, timeout=self.timeout) as resp:
                 resp_data = json.loads(resp.read().decode("utf-8"))
-                choice = resp_data.get("choices", [{}])[0]
-                msg = choice.get("message", {})
+                choice = (resp_data.get("choices") or [{}])[0]
+                msg = choice.get("message") or {}
                 content = (msg.get("content") or "").strip()
-                # 严禁将大模型的内部思考过程(reasoning)混入最终回答
-                if content and 80 <= len(content) <= 480:
+                # 严禁将大模型的内部思考过程(reasoning)混入最终回答；不再用硬性 80-480 字范围误杀有效回答
+                if content and len(content) >= 10:
                     cleaned = clean_markdown(content)
-                    with self._lock:
-                        self._cache[cache_key] = cleaned
-                    return cleaned
+                    if cleaned:
+                        with self._lock:
+                            self._cache[cache_key] = cleaned
+                        return cleaned
+        except urllib.error.HTTPError as e:
+            err_body = ""
+            try:
+                err_body = e.read().decode("utf-8", errors="ignore")[:300]
+            except Exception:
+                pass
+            if self.api_key and self.api_key in err_body:
+                err_body = err_body.replace(self.api_key, "***")
+            print(f"[LLMClient] 调用 API 异常/超时降级: HTTP {e.code} {e.reason} | {err_body}", file=sys.stderr)
+            return None
         except Exception as e:
             print(f"[LLMClient] 调用 API 异常/超时降级: {e}", file=sys.stderr)
             return None
@@ -1466,10 +1478,16 @@ class L2DeepRetriever:
                             s += 3.0 * matched_c
                     adj_a.append(s)
 
-                top_a_idx = max(range(len(adj_a)), key=lambda i: adj_a[i])
+                ranked_a = sorted(range(len(adj_a)), key=lambda i: adj_a[i], reverse=True)
+                top_a_idx = ranked_a[0]
                 best_a_score = adj_a[top_a_idx]
-                if best_a_score >= 3.0:
-                    best_a = self.l2a_entries[top_a_idx]
+                top_a_list = [self.l2a_entries[i] for i in ranked_a[:3] if adj_a[i] >= 3.0]
+                if top_a_list:
+                    best_a = top_a_list[0]
+            else:
+                top_a_list = []
+        else:
+            top_a_list = []
 
         # 2. 检索 L2B (精读总集与分块笔记，已严格剔除本块人物索引)
         best_b = None
@@ -1501,10 +1519,16 @@ class L2DeepRetriever:
                             s += 3.0 * matched_c
                     adj_b.append(s)
 
-                top_b_idx = max(range(len(adj_b)), key=lambda i: adj_b[i])
+                ranked_b = sorted(range(len(adj_b)), key=lambda i: adj_b[i], reverse=True)
+                top_b_idx = ranked_b[0]
                 best_b_score = adj_b[top_b_idx]
-                if best_b_score >= 3.0:
-                    best_b = self.l2b_entries[top_b_idx]
+                top_b_list = [self.l2b_entries[i] for i in ranked_b[:3] if adj_b[i] >= 3.0]
+                if top_b_list:
+                    best_b = top_b_list[0]
+            else:
+                top_b_list = []
+        else:
+            top_b_list = []
 
         # 3. 检查是否显式提问原文章节或对白 (如 "第55章虫鸣", '齐夏听后摇摇头')
         m_chap = re.search(r"第\s*(\d+)\s*章", query)
@@ -1576,17 +1600,35 @@ class L2DeepRetriever:
             llm_ans = None
             if self.llm_client and self.llm_client.enabled:
                 context_blocks = []
-                if best_a:
-                    context_blocks.append(f"【核心设定/人物档案】\n{best_a.get('title', '')}：{best_a.get('desc', '')}")
-                if best_b and best_b != best_a:
-                    b_text = best_b.get('body', '')[:800]
-                    context_blocks.append(f"【精读笔记/剧情出处】\n{best_b.get('breadcrumb', '')}\n{b_text}")
-                joined_context = "\n\n".join(context_blocks)[:1600]
+                seen_titles = set()
+                for idx_a, cand_a in enumerate(top_a_list[:3]):
+                    t_a = cand_a.get("title", "")
+                    if t_a and t_a not in seen_titles:
+                        seen_titles.add(t_a)
+                        context_blocks.append(f"【核心设定/人物档案 {idx_a + 1}】\n{t_a}：{cand_a.get('desc', '')[:600]}")
+                for idx_b, cand_b in enumerate(top_b_list[:3]):
+                    bc_b = cand_b.get("breadcrumb", "")
+                    b_text = cand_b.get("body", "")[:900]
+                    if b_text:
+                        context_blocks.append(f"【精读笔记/剧情出处 {idx_b + 1}】\n{bc_b}\n{b_text}")
+                # 若结构化命中置信度一般或涉及具体剧情细节，补充 L2C 原文Top-2相关片段提升准确度
+                if best_a_score < 25.0 or not best_a:
+                    self._init_l2c_lazy()
+                    if self._l2c_available and self.l2c_bm25 and self.l2c_chapters:
+                        scores_c = self.l2c_bm25.score(q_terms)
+                        if scores_c:
+                            ranked_c = sorted(range(len(scores_c)), key=lambda i: scores_c[i], reverse=True)
+                            for c_idx in ranked_c[:2]:
+                                if scores_c[c_idx] >= 6.0:
+                                    c_chap = self.l2c_chapters[c_idx]
+                                    c_snip = self._assemble_content(c_chap.get("content", ""), q_terms)[:600]
+                                    if c_snip:
+                                        context_blocks.append(f"【原文章节参考 · {c_chap.get('header', '')}】\n{c_snip}")
+                joined_context = "\n\n".join(context_blocks)[:3600]
                 user_prompt = (
-                    f"请结合以下关于《十日终焉》原著与精读的参考资料，以小说专家的口吻回答读者的提问。"
-                    f"开门见山第一句直接回答核心结论（如是谁、什么关系、什么能力、多少时间），"
-                    f"如果参考资料中没有一字不差的原话，请根据参考资料里的设定逻辑深入分析推导，"
-                    f"语言自然纯口语，严禁使用任何Markdown标记，篇幅控制在150-300字，末尾注明（出处：第X-Y章）。\n\n"
+                    f"请严格依据以下关于《十日终焉》原著与精读的多条参考资料，以小说专家的口吻准确回答读者提问。"
+                    f"第一句开门见山给出核心结论，逻辑清晰、忠实原著，不编造资料中未提及的内容，"
+                    f"纯口语无Markdown标记，篇幅120-350字，末尾注明（出处：第X-Y章）。\n\n"
                     f"【参考资料】\n{joined_context}\n\n【读者提问】\n{query}"
                 )
                 llm_ans = self.llm_client.chat_complete(ORAL_SYSTEM_PROMPT, user_prompt)
@@ -1613,28 +1655,53 @@ class L2DeepRetriever:
                 "model": getattr(self.llm_client, "model", DEFAULT_LLM_MODEL),
             }
 
-        # 5. 兜底检索 L2C (原文章节 1360 章)
+        # 5. 兜底检索 L2C (原文章节 1360 章，优先借助大模型总结提升准确度)
         self._init_l2c_lazy()
         if self._l2c_available and self.l2c_bm25 and self.l2c_chapters:
             scores_c = self.l2c_bm25.score(q_terms)
             if scores_c:
-                top_c_idx = max(range(len(scores_c)), key=lambda i: scores_c[i])
+                ranked_c = sorted(range(len(scores_c)), key=lambda i: scores_c[i], reverse=True)
+                top_c_idx = ranked_c[0]
                 best_c_score = scores_c[top_c_idx]
                 if best_c_score >= 3.0:
                     top_chap = self.l2c_chapters[top_c_idx]
                     chap_header = top_chap.get("header", "")
-                    content = self._assemble_content(top_chap.get("content", ""), q_terms)
-                    if len(clean_markdown(content)) < 150:
-                        content = top_chap.get("content", "")[:350]
-                    ans_text = format_oral_answer(content, chap_header)
+                    llm_ans = None
+                    if self.llm_client and self.llm_client.enabled:
+                        c_blocks = []
+                        for ci in ranked_c[:2]:
+                            if scores_c[ci] >= 3.0:
+                                ch = self.l2c_chapters[ci]
+                                c_blocks.append(f"【{ch.get('header', '')}】\n{ch.get('content', '')[:1200]}")
+                        user_prompt = (
+                            f"请严格依据以下《十日终焉》原文章节内容回答读者提问，开门见山给出核心结论，"
+                            f"纯口语无Markdown标记，篇幅120-350字，末尾注明（出处：{chap_header}）。\n\n"
+                            f"{chr(10).join(c_blocks)[:2600]}\n\n【读者提问】\n{query}"
+                        )
+                        llm_ans = self.llm_client.chat_complete(ORAL_SYSTEM_PROMPT, user_prompt)
+                        if llm_ans:
+                            llm_ans = clean_markdown(llm_ans)
+                            if not re.search(r"（出处：.*?）$", llm_ans) and chap_header:
+                                llm_ans = f"{llm_ans.rstrip('。')}。（出处：{chap_header}）"
+                    if llm_ans:
+                        ans_text = llm_ans
+                        c_origin = "大模型生成"
+                        c_gen = "大模型生成"
+                    else:
+                        content = self._assemble_content(top_chap.get("content", ""), q_terms)
+                        if len(clean_markdown(content)) < 150:
+                            content = top_chap.get("content", "")[:350]
+                        ans_text = format_oral_answer(content, chap_header)
+                        c_origin = "原文深度召回"
+                        c_gen = "本地深度召回"
                     score = round(min(1.0, 0.5 + 0.02 * best_c_score), 3)
                     return {
                         "answer": ans_text,
                         "sources": f"原文{chap_header}",
-                        "origin": "原文深度召回",
+                        "origin": c_origin,
                         "score": score,
                         "matched_question": chap_header,
-                        "generator": "本地深度召回",
+                        "generator": c_gen,
                     }
 
         return None
@@ -2451,7 +2518,9 @@ class NovelKnowledgeBase:
             )
 
         # 3. L1 问答库高置信模糊秒答 (<3ms)
-        qa_hits = self.search_archive(q_clean, top_k=1, min_score=0.60)
+        # 大模型开启时提高模糊阈值，防止不相关问题被问答库低分条目误截胡
+        l1_min_score = 0.78 if (self.llm_client and self.llm_client.enabled) else 0.60
+        qa_hits = self.search_archive(q_clean, top_k=1, min_score=l1_min_score)
         if qa_hits:
             score, entry = qa_hits[0]
             matched_q = entry.get("question", "")
@@ -2499,8 +2568,11 @@ class NovelKnowledgeBase:
                 )
             l2_res = self.l2_retriever.retrieve(q_clean)
             if l2_res:
-                with self._qa_lock:
-                    self._l2_cache[q_norm] = dict(l2_res)
+                # 若大模型已启用但本次因异常降级为本地召回，不写入缓存，避免故障结果永久污染
+                should_cache = not (self.llm_client and self.llm_client.enabled and l2_res.get("origin") != "大模型生成")
+                if should_cache:
+                    with self._qa_lock:
+                        self._l2_cache[q_norm] = dict(l2_res)
                 res = self._pack_response(
                     raw_query=raw_query,
                     answer=l2_res["answer"],
@@ -2612,6 +2684,8 @@ class TTSService:
     def __init__(self, cache_dir: Optional[str] = None, max_pending: int = 512, max_workers: int = 4):
         self.cache_dir = cache_dir or os.environ.get("NOVEL_TTS_CACHE", "/tmp/novel_tts_cache")
         self._synthesize_lock = threading.Lock()
+        self._key_locks_guard = threading.Lock()
+        self._key_locks: Dict[str, threading.Lock] = {}
         self._pending_lock = threading.Lock()
         self.max_pending = max_pending
         self.pending_tasks: collections.OrderedDict[str, Tuple[str, str, str]] = collections.OrderedDict()
@@ -2719,6 +2793,64 @@ class TTSService:
                 return True
             return False
 
+    def _get_key_lock(self, ck: str) -> threading.Lock:
+        with self._key_locks_guard:
+            lock = self._key_locks.get(ck)
+            if lock is None:
+                if len(self._key_locks) > 1024:
+                    self._key_locks.clear()
+                lock = threading.Lock()
+                self._key_locks[ck] = lock
+            return lock
+
+    def resolve_edge_voice(self, voice: str) -> Optional[str]:
+        if edge_tts is None:
+            return None
+        if voice.endswith("Neural") or "edge" in VOICES.get(voice, {}).get("engine", ""):
+            return voice if voice.endswith("Neural") else DEFAULT_VOICE
+        if voice in SAY_TO_EDGE and not IS_MAC:
+            return SAY_TO_EDGE[voice]
+        return None
+
+    def stream_edge_mp3(self, text: str, voice: str, rate: str, write_chunk) -> bool:
+        """流式合成 edge-tts MP3，边收到音频帧边回调 write_chunk，同时落盘缓存。"""
+        edge_voice = self.resolve_edge_voice(voice)
+        text = text.strip()
+        if not edge_voice or not text:
+            return False
+        ck = self.cache_key(text, voice, rate)
+        mp3_out = os.path.join(self.cache_dir, ck + ".mp3")
+        tmp_mp3 = os.path.join(self.cache_dir, f".{ck}_{os.getpid()}_{threading.get_ident()}.stream.mp3")
+        wrote_any = False
+
+        async def _stream():
+            nonlocal wrote_any
+            with open(tmp_mp3, "wb") as f:
+                async for chunk in edge_tts.Communicate(text, edge_voice, rate=rate).stream():
+                    if chunk.get("type") == "audio":
+                        data = chunk.get("data") or b""
+                        if data:
+                            f.write(data)
+                            write_chunk(data)
+                            wrote_any = True
+
+        try:
+            asyncio.run(_stream())
+            if wrote_any and os.path.isfile(tmp_mp3) and os.path.getsize(tmp_mp3) > 0:
+                os.replace(tmp_mp3, mp3_out)
+                return True
+        except (BrokenPipeError, ConnectionResetError):
+            return wrote_any
+        except Exception as e:
+            print(f"[TTS] edge-tts 流式合成失败({e})", file=sys.stderr)
+        finally:
+            if os.path.isfile(tmp_mp3):
+                try:
+                    os.remove(tmp_mp3)
+                except OSError:
+                    pass
+        return wrote_any
+
     def synthesize(self, text: str, voice: str = DEFAULT_VOICE, rate: str = "+0%") -> Tuple[str, str, str]:
         """合成语音，返回 (文件路径, mime_type, engine_name)。带文件缓存。"""
         text = text.strip()
@@ -2733,7 +2865,7 @@ class TTSService:
                 engine = "cache"
                 return cached_path, mime, engine
 
-        with self._synthesize_lock:
+        with self._get_key_lock(ck):
             # 双重检查缓存，避免并发竞争重复合成
             for ext, mime in [(".mp3", "audio/mpeg"), (".wav", "audio/wav"), (".aiff", "audio/aiff")]:
                 cached_path = os.path.join(self.cache_dir, ck + ext)
@@ -3257,6 +3389,16 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         <option value="zh-CN-XiaoxiaoNeural">微软 晓晓 (女声·推荐)</option>
       </select>
 
+      <div class="sidebar-title" style="margin-top: 12px;">朗读语速</div>
+      <select id="rateSelect">
+        <option value="1.0">1.0x 标准语速</option>
+        <option value="1.2" selected>1.2x 流畅推荐</option>
+        <option value="1.35">1.35x 较快</option>
+        <option value="1.5">1.5x 快速</option>
+        <option value="1.75">1.75x 极速</option>
+        <option value="2.0">2.0x 两倍速</option>
+      </select>
+
       <div class="toggle-group">
         <span>自动朗读回答</span>
         <label class="toggle">
@@ -3339,6 +3481,24 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     const questionInput = document.getElementById('questionInput');
     const sendBtn = document.getElementById('sendBtn');
     const voiceSelect = document.getElementById('voiceSelect');
+    const rateSelect = document.getElementById('rateSelect');
+    const RATE_KEY = 'novel_playback_rate';
+    function getPlaybackRate() {
+      const v = parseFloat(rateSelect ? rateSelect.value : '1.2');
+      return (!isNaN(v) && v >= 0.5 && v <= 3.0) ? v : 1.2;
+    }
+    if (rateSelect) {
+      const savedRate = localStorage.getItem(RATE_KEY);
+      if (savedRate && Array.from(rateSelect.options).some(o => o.value === savedRate)) {
+        rateSelect.value = savedRate;
+      }
+      rateSelect.addEventListener('change', () => {
+        localStorage.setItem(RATE_KEY, rateSelect.value);
+        if (currentAudio) {
+          currentAudio.playbackRate = getPlaybackRate();
+        }
+      });
+    }
     const autoPlayToggle = document.getElementById('autoPlayToggle');
     const voiceBadge = document.getElementById('voiceBadge');
     const llmBadge = document.getElementById('llmBadge');
@@ -3668,6 +3828,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
           if (currentAudio && currentAudio !== a) currentAudio.pause();
           document.querySelectorAll('.play-btn').forEach(b => { if (b !== btn) b.textContent = '▶'; });
           currentAudio = a;
+          a.playbackRate = getPlaybackRate();
           btn.textContent = '❚❚';
           a.play().catch(e => { console.warn('Play failed:', e); btn.textContent = '▶'; });
         }
@@ -3678,6 +3839,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         document.querySelectorAll('.play-btn').forEach(b => b.textContent = '▶');
       }
       const audio = new Audio(url);
+      audio.playbackRate = getPlaybackRate();
       btn._audio = audio;
       btn._audioUrl = url;
       currentAudio = audio;
@@ -4443,9 +4605,38 @@ class NovelQAHandler(http.server.BaseHTTPRequestHandler):
             self.send_error(404, "File Not Found")
             return
         size = os.path.getsize(file_path)
+        range_header = self.headers.get("Range")
         try:
+            if range_header and range_header.startswith("bytes="):
+                m_rng = re.match(r"^bytes=(\d*)-(\d*)$", range_header.strip())
+                if m_rng:
+                    start_s, end_s = m_rng.group(1), m_rng.group(2)
+                    start = int(start_s) if start_s else 0
+                    end = int(end_s) if end_s else size - 1
+                    end = min(end, size - 1)
+                    if 0 <= start <= end < size:
+                        chunk_len = end - start + 1
+                        self.send_response(206)
+                        self.send_header("Content-Type", mime_type)
+                        self.send_header("Accept-Ranges", "bytes")
+                        self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+                        self.send_header("Content-Length", str(chunk_len))
+                        self.send_header("Cache-Control", "public, max-age=86400")
+                        self.send_header("Access-Control-Allow-Origin", "*")
+                        self.end_headers()
+                        with open(file_path, "rb") as f:
+                            f.seek(start)
+                            rem = chunk_len
+                            while rem > 0:
+                                buf = f.read(min(65536, rem))
+                                if not buf:
+                                    break
+                                self.wfile.write(buf)
+                                rem -= len(buf)
+                        return
             self.send_response(200)
             self.send_header("Content-Type", mime_type)
+            self.send_header("Accept-Ranges", "bytes")
             self.send_header("Content-Length", str(size))
             self.send_header("Cache-Control", "public, max-age=86400")
             self.send_header("Access-Control-Allow-Origin", "*")
@@ -4598,10 +4789,28 @@ class NovelQAHandler(http.server.BaseHTTPRequestHandler):
                     self._send_file(cand_path, cand_mime)
                     return
 
-            # 2. 若在磁盘缓存未直接命中，但属于已注册待合成的任务，则按需同步/等待合成并直接输出
+            # 2. 若在磁盘缓存未直接命中，但属于已注册待合成的任务，优先流式边合成边输出（首包直达），失败再回退同步合成
             pending_item = self.tts.get_pending(hash_part)
             if pending_item:
                 pending_text, pending_voice, pending_rate = pending_item
+                if self.tts.resolve_edge_voice(pending_voice) and not self.headers.get("Range"):
+                    headers_sent = False
+
+                    def _write_chunk(data: bytes):
+                        nonlocal headers_sent
+                        if not headers_sent:
+                            self.send_response(200)
+                            self.send_header("Content-Type", "audio/mpeg")
+                            self.send_header("Cache-Control", "public, max-age=86400")
+                            self.send_header("Access-Control-Allow-Origin", "*")
+                            self.end_headers()
+                            headers_sent = True
+                        self.wfile.write(data)
+                        self.wfile.flush()
+
+                    ok = self.tts.stream_edge_mp3(pending_text, pending_voice, pending_rate, _write_chunk)
+                    if ok or headers_sent:
+                        return
                 try:
                     file_path, mime, _ = self.tts.synthesize(pending_text, pending_voice, pending_rate)
                     if os.path.isfile(file_path) and os.path.getsize(file_path) > 0:
